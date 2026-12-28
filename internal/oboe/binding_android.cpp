@@ -18,6 +18,7 @@
 #include "oboe_oboe_Oboe_android.h"
 
 #include <android/api-level.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -142,6 +143,7 @@ public:
 private:
   Stream();
   void LoopRead();
+  void WaitWhileIdle(int target);
   void LoopStartRetry();
 
   // The Locked functions must be called with mutex_ held.
@@ -168,13 +170,21 @@ private:
   // cond_ wakes start_retry_thread_ when a start is deferred.
   std::condition_variable cond_;
 
+  // read_cond_ wakes read_thread_, which waits on it while fifo_ is full and
+  // the stream isn't running. It is notified, with mutex_ held, by all that
+  // ends that: the stream starting, and fifo_ being emptied or its fill target
+  // changed for a new stream.
+  std::condition_variable read_cond_;
+
   std::shared_ptr<oboe::AudioStream> stream_;
 
   // audio_api_ is the API stream_ is opened with. It falls back to OpenSL ES
   // for good once AAudio refuses to play.
   oboe::AudioApi audio_api_ = AudioApiForSdk();
 
-  State state_ = State::kStopped;
+  // state_ is written with mutex_ held. It is atomic so that LoopRead can read
+  // it before each sleep without taking mutex_.
+  std::atomic<State> state_{State::kStopped};
   bool suspended_ = false;
   bool play_called_ = false;
 
@@ -333,6 +343,8 @@ Status Stream::EnsureStreamLocked() {
   // emptied here. Its contents were mixed for the device that went away and
   // would otherwise be played late on the new one.
   fifo_->setReadCounter(fifo_->getWriteCounter());
+  // Filling it now has sound queued by the first callback.
+  read_cond_.notify_one();
   return Status{};
 }
 
@@ -382,6 +394,7 @@ Status Stream::StartOrDeferLocked() {
   }
   state_ = State::kRunning;
   running_since_ = std::chrono::steady_clock::now();
+  read_cond_.notify_one();
   return Status{};
 }
 
@@ -629,7 +642,27 @@ void Stream::MeasureDelay() {
   }
 }
 
+// WaitWhileIdle blocks LoopRead until the stream runs or fifo_ is made ready
+// for a new one. Only a running stream takes frames from fifo_, so until then
+// a full fifo_ stays full, and looking again every few milliseconds would only
+// keep the processor awake: an app paused in the background was killed by
+// Android for it.
+void Stream::WaitWhileIdle(int target) {
+  std::unique_lock<std::mutex> lock{mutex_};
+  // Both are read again under mutex_, which what ends the wait holds, so that
+  // a notification can't come between the check and the wait.
+  if (state_ == State::kRunning ||
+      static_cast<int>(fifo_->getFullFramesAvailable()) + read_frames_ <=
+          target) {
+    return;
+  }
+  read_cond_.wait(lock);
+}
+
 void Stream::LoopRead() {
+  // The name shows in profiles, and TestReadThreadSleepsWhileSuspended finds
+  // the thread by it.
+  pthread_setname_np(pthread_self(), "oto-read");
   auto measured = std::chrono::steady_clock::now();
   for (;;) {
     if (auto now = std::chrono::steady_clock::now();
@@ -648,6 +681,10 @@ void Stream::LoopRead() {
                           read_frames_);
     int full_frames = static_cast<int>(fifo_->getFullFramesAvailable());
     if (full_frames + read_frames_ > target) {
+      if (state_ != State::kRunning) {
+        WaitWhileIdle(target);
+        continue;
+      }
       // Wait for onAudioReady to consume enough frames for one whole read.
       // Sleeping here is fine: only onAudioReady must avoid blocking.
       std::chrono::microseconds wait{
